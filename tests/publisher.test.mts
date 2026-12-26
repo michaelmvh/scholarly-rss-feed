@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { githubClient, waitForDeployment } from "../publisher/github.mts";
-import { loadConfig, publish, redact, removeRun, type Config, type Run } from "../publisher/main.mts";
+import { isPublishedCopyCurrent, loadConfig, publish, redact, removeRun, type Config, type Run } from "../publisher/main.mts";
 
 const identity = {
   ...process.env, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.org",
@@ -29,7 +29,7 @@ async function setup() {
   const config: Config = {
     state: path.join(root, "state"), repository: "fixture/reading-site",
     mode: "prepare", bootstrap: true,
-    allowShrink: false, gitName: "Fixture", gitEmail: "fixture@example.org",
+    allowShrink: false, unchangedHours: 0, gitName: "Fixture", gitEmail: "fixture@example.org",
     mailto: "fixture@example.org", githubToken: "fixture-github-token", openalexKey: "fixture-openalex-key", model: { GSRF_MODEL_URL: "http://model.example/v1" },
   };
   const calls: { command: string; args: string[]; env: NodeJS.ProcessEnv }[] = [];
@@ -38,6 +38,7 @@ async function setup() {
   let wrongOrigin = false;
   let deploymentChecks = 0;
   let updateUiDuringCollection = false;
+  let snapshotExtra: Record<string, unknown> = {};
   let snapshotFeeds: { id: string; collected_at: string }[] | undefined;
   const run: Run = async (command, args, options) => {
     calls.push({ command, args, env: options.env });
@@ -57,7 +58,7 @@ async function setup() {
       await mkdir(candidate, { recursive: true });
       const collectedNow = new Date().toISOString();
       const feeds = snapshotFeeds?.map((feed) => ({ ...feed, collected_at: feed.collected_at || collectedNow }));
-      await writeFile(path.join(candidate, "snapshot.json"), JSON.stringify({ schema_version: 1, article_files: [], ...(feeds ? { feeds } : {}) }));
+      await writeFile(path.join(candidate, "snapshot.json"), JSON.stringify({ schema_version: 1, article_files: [], generated_at: collectedNow, ...snapshotExtra, ...(feeds ? { feeds } : {}) }));
       if (updateUiDuringCollection) {
         await writeFile(path.join(seed, "reader-ui.txt"), "independent UI update");
         git(seed, ["add", "reader-ui.txt"]); git(seed, ["commit", "-m", "Update reader UI"]); git(seed, ["push"]);
@@ -81,6 +82,7 @@ async function setup() {
     updateUi: () => { updateUiDuringCollection = true; },
     /** Feeds the fake collector writes; an empty collected_at means "collected during this run". */
     setSnapshotFeeds: (feeds: typeof snapshotFeeds) => { snapshotFeeds = feeds; },
+    setSnapshotExtra: (extra: Record<string, unknown>) => { snapshotExtra = extra; },
     deploymentChecks: () => deploymentChecks,
     run: () => publish(config, {
       run, request: async () => ({}), log: (message) => log.push(message),
@@ -109,6 +111,7 @@ test("publish commits only JSON data, waits for deployment, and skips unchanged 
   const f = await setup();
   try {
     f.config.mode = "publish";
+    f.setSnapshotExtra({ generated_at: "2026-11-05T02:03:00Z" });
     await f.run();
     assert.equal(f.git(["rev-list", "--count", "HEAD"]), "2");
     assert.equal(f.git(["status", "--porcelain"]), "");
@@ -235,6 +238,11 @@ test("configuration reads one dotenv credentials file and prepare is the default
     };
     const config = await loadConfig(env);
     assert.equal(config.mode, "prepare");
+    assert.equal(config.unchangedHours, 0);
+    assert.equal((await loadConfig({ ...env, PUBLISH_UNCHANGED_AFTER_HOURS: "24" })).unchangedHours, 24);
+    for (const value of ["25", "-1", "1.5", "daily"]) {
+      await assert.rejects(loadConfig({ ...env, PUBLISH_UNCHANGED_AFTER_HOURS: value }), /PUBLISH_UNCHANGED_AFTER_HOURS/);
+    }
     assert.equal(config.githubToken, "fixture-gh");
     assert.equal(config.openalexKey, "fixture-oa");
     assert.deepEqual(config.model, {});
@@ -315,4 +323,75 @@ test("a fully refreshed run's summary has no stale_feeds entry", async () => {
     assert.equal(summary.status, "deployed");
     assert.ok(!("stale_feeds" in summary));
   } finally { await rm(f.root, { recursive: true }); }
+});
+
+test("timestamp-only snapshots are held back only when configured, and only until the limit", async () => {
+  const f = await setup();
+  const snapshotAt = (time: string, extra: Record<string, unknown> = {}) => {
+    f.setSnapshotFeeds([{ id: "feed", collected_at: time }]);
+    f.setSnapshotExtra({ generated_at: time, ...extra });
+  };
+  const commits = () => f.git(["rev-list", "--count", "HEAD"]);
+  const status = async () => JSON.parse(await readFile(path.join(f.config.state, "last-run.json"), "utf8")).status;
+  try {
+    f.config.mode = "publish";
+    snapshotAt("2026-11-05T02:00:00Z");
+    await f.run();
+    snapshotAt("2026-11-05T04:00:00Z");
+    await f.run();
+    assert.equal(commits(), "3", "the default still publishes every run");
+
+    f.config.unchangedHours = 24;
+    snapshotAt("2026-11-05T06:00:00Z");
+    await f.run();
+    assert.equal(commits(), "3");
+    assert.equal(await status(), "unchanged");
+    assert.equal(f.git(["status", "--porcelain"]), "");
+    assert.equal((await readdir(path.join(f.config.state, "work"))).length, 0);
+
+    snapshotAt("2026-11-05T08:00:00Z", { article_files: [{ path: "articles/00.json", sha256: "new", count: 1 }] });
+    await f.run();
+    assert.equal(commits(), "4", "changed articles are published");
+    assert.equal(await status(), "deployed");
+
+    snapshotAt("2026-11-06T08:00:00Z", { article_files: [{ path: "articles/00.json", sha256: "new", count: 1 }] });
+    await f.run();
+    assert.equal(commits(), "5", "timestamps are refreshed once the limit is reached");
+  } finally { await rm(f.root, { recursive: true }); }
+});
+
+test("a held-back snapshot is published when the existing deployment failed", async () => {
+  const f = await setup();
+  try {
+    f.config.mode = "publish";
+    f.config.unchangedHours = 24;
+    f.setSnapshotFeeds([{ id: "feed", collected_at: "2026-11-05T02:00:00Z" }]);
+    f.setSnapshotExtra({ generated_at: "2026-11-05T02:00:00Z" });
+    await f.run();
+    f.setSnapshotExtra({ generated_at: "2026-11-05T04:00:00Z" });
+    f.fail("deploy");
+    await assert.rejects(f.run(), /deploy failed/);
+    assert.equal(f.git(["rev-list", "--count", "HEAD"]), "3");
+  } finally { await rm(f.root, { recursive: true }); }
+});
+
+test("a recovering or long-stale feed counts as a change", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "publisher-compare-"));
+  const write = async (name: string, policy: string, feedTimes: string[]) => {
+    await mkdir(path.join(root, name), { recursive: true });
+    await writeFile(path.join(root, name, "snapshot.json"), JSON.stringify({
+      generated_at: "2026-11-05T02:00:00Z", freshness_policy: policy, article_files: [],
+      feeds: feedTimes.map((collected_at, index) => ({ id: `feed-${index}`, collected_at })),
+    }));
+  };
+  const current = () => isPublishedCopyCurrent(path.join(root, "old"), path.join(root, "new"), 24);
+  try {
+    await write("old", "stale", ["2026-11-03T20:00:00Z", "2026-11-05T01:00:00Z"]);
+    await write("new", "stale", ["2026-11-03T20:00:00Z", "2026-11-05T02:00:00Z"]);
+    assert.equal(await current(), true);
+    await write("new", "fresh", ["2026-11-03T20:00:00Z", "2026-11-05T02:00:00Z"]);
+    assert.equal(await current(), false);
+    await write("new", "stale", ["2026-11-05T02:00:00Z", "2026-11-05T01:00:00Z"]);
+    assert.equal(await current(), false);
+  } finally { await rm(root, { recursive: true }); }
 });
