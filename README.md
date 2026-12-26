@@ -307,6 +307,7 @@ default_feed = "myfield"           # served at bare "/"
 
 [settings]
 from_days = 365                    # default recency window
+excluded_openalex_types = ["dataset", "software"]  # not papers; see below
 
 [feeds.myfield]
 title = "Machine Learning & Synthetic Biology"
@@ -346,6 +347,14 @@ Per-feed keys:
 | `topics` | OpenAlex topic IDs used to narrow results |
 | `from_days` | Feed-specific rolling recency window in days |
 | `from` | Explicit earliest publication date in `YYYY-MM-DD` format |
+
+`excluded_openalex_types` lists OpenAlex work types that are not
+papers, such as `dataset`, `software`, `peer-review`, `paratext` (journal covers) and `erratum`.
+They are left out of author, journal and search queries. Remove a name to show that kind again,
+or delete the setting to show them all; only `supplementary-materials` is always left out.
+Articles already collected keep their pages, and curated collections are never filtered. A feed
+with `relevance_filter = "protein_design"` ignores the setting because it accepts only articles,
+preprints and reviews.
 
 Each `people` entry accepts:
 
