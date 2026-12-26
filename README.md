@@ -36,7 +36,7 @@ Edit code or feeds.toml
 Push to GitHub main
         |
         v
-GitHub Actions builds linux/amd64 and publishes to GHCR
+GitHub Actions builds linux/amd64 and linux/arm64 and publishes to GHCR
         |
         v
 The NAS pulls the new image and recreates the container
@@ -160,7 +160,7 @@ images and publishing-repository code. Git remotes are checked before use, and t
 embedded in URLs, generated files, or the image.
 
 The Dockerfile has explicit `server` and `publisher` targets; the default remains `server`.
-GitHub Actions publishes both images for `linux/amd64`. Publisher orchestration is strict
+GitHub Actions publishes both images for `linux/amd64` and `linux/arm64`. Publisher orchestration is strict
 TypeScript run directly by Node.js 24. Validation installs only the reader repository's
 production dependencies; UI compilation/browser tooling is not run on the NAS.
 Use `npm run typecheck:publisher` and `npm test` for
@@ -711,8 +711,8 @@ The [`Publish Docker image`](./.github/workflows/docker-publish.yml) workflow ru
 
 It uses the repository's built-in `GITHUB_TOKEN`; no registry secret is required. Published
 tags include `latest` for `main`, branch/semantic-version tags where applicable, and an
-immutable `sha-...` tag for each build. The image targets `linux/amd64`, matching the Synology
-DS423+.
+immutable `sha-...` tag for each build. Each tag covers `linux/amd64`, matching the Synology
+DS423+, and `linux/arm64`, for Apple silicon Macs; Docker pulls the matching one by itself.
 
 After pushing a change, verify the workflow succeeded in the repository's **Actions** tab
 before expecting the NAS to find a new image.
