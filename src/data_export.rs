@@ -361,11 +361,26 @@ fn load_previous(previous: Option<&Path>) -> Result<PreviousSnapshot, String> {
     })
 }
 
+/// The form of an identity key used for comparison. DOIs ignore letter case, and sources do
+/// disagree on it (arXiv's own `10.48550/arXiv.…` is `10.48550/arxiv.…` in OpenAlex). Stored
+/// keys keep their original spelling because the reader requires retained keys unchanged.
+fn comparable_key(key: &str) -> String {
+    if key.to_ascii_lowercase().starts_with("https://doi.org/") {
+        key.to_lowercase()
+    } else {
+        key.to_string()
+    }
+}
+
+/// Which articles own each identity, by `comparable_key`. More than one owner means that
+/// entries were stored separately and still need to be reconciled.
+type IdentityIndex = BTreeMap<String, BTreeSet<String>>;
+
 fn identify(
     publication: &Publication,
     keys: &BTreeSet<String>,
     archive: &mut BTreeMap<String, Article>,
-    index: &mut BTreeMap<String, String>,
+    index: &mut IdentityIndex,
     current: &mut BTreeMap<String, usize>,
 ) -> Result<String, String> {
     if keys.is_empty() {
@@ -373,7 +388,8 @@ fn identify(
     }
     let matches = keys
         .iter()
-        .filter_map(|key| index.get(key))
+        .filter_map(|key| index.get(&comparable_key(key)))
+        .flatten()
         .cloned()
         .collect::<BTreeSet<_>>();
     let id = matches
@@ -464,7 +480,7 @@ fn identify(
         }
     }
     for key in &article.identity_keys {
-        index.insert(key.clone(), id.clone());
+        index.insert(comparable_key(key), BTreeSet::from([id.clone()]));
     }
     archive.insert(id.clone(), article);
     let priority = current.len();
@@ -600,15 +616,15 @@ fn export_with_failed_feeds(
         stale_feeds.push(stale_feed_fallback(name, refresh_error, &mut previous)?);
     }
     let mut archive = std::mem::take(&mut previous.archive);
-    let mut index = archive
-        .values()
-        .flat_map(|article| {
-            article
-                .identity_keys
-                .iter()
-                .map(|key| (key.clone(), article.id.clone()))
-        })
-        .collect::<BTreeMap<_, _>>();
+    let mut index = IdentityIndex::new();
+    for article in archive.values() {
+        for key in &article.identity_keys {
+            index
+                .entry(comparable_key(key))
+                .or_default()
+                .insert(article.id.clone());
+        }
+    }
     let mut current = BTreeMap::new();
     let mut feeds = Vec::new();
     // Prefer the default feed's canonical metadata, not whichever feed sorts last.
@@ -1483,6 +1499,75 @@ mod tests {
     }
 
     #[test]
+    fn entries_stored_apart_by_doi_letter_case_are_reconciled() {
+        let paper = |id: &str, doi: &str| {
+            let mut input = sample(id, false);
+            input.keys[0].insert(doi.to_string());
+            input
+        };
+        let native = "https://doi.org/10.48550/arXiv.2612.00001";
+        let openalex = "https://doi.org/10.48550/arxiv.2612.00001";
+        let previous = directory();
+        let output = directory();
+        let inputs = || BTreeMap::from([
+            ("main".to_string(), paper("native", native)),
+            ("other".to_string(), paper("openalex", openalex)),
+        ]);
+        let mut archive = BTreeMap::new();
+        for (name, input) in inputs() {
+            // A fresh index per entry reproduces the old case-sensitive separation.
+            let id = identify(
+                &input.feed.publications[0], &input.keys[0], &mut archive,
+                &mut IdentityIndex::new(), &mut BTreeMap::new(),
+            ).unwrap();
+            assert!(archive.contains_key(&id), "{name}");
+        }
+        assert_eq!(archive.len(), 2);
+        write_archive(&previous, &archive);
+
+        export(&ExportArgs::new(output.clone(), Some(previous.clone())), "main", inputs()).unwrap();
+        let merged = load_archive(Some(&output)).unwrap();
+        assert_eq!(merged.len(), 2, "the old URL must survive as an alias");
+        let canonical = merged.values().find(|article| article.canonical_id.is_none()).unwrap();
+        let alias = merged.values().find(|article| article.canonical_id.is_some()).unwrap();
+        assert_eq!(alias.canonical_id.as_ref(), Some(&canonical.id));
+        for key in [native, openalex] {
+            assert!(canonical.identity_keys.contains(key), "{key}");
+        }
+        let snapshot: Snapshot =
+            serde_json::from_slice(&fs::read(output.join("snapshot.json")).unwrap()).unwrap();
+        for feed in &snapshot.feeds {
+            assert_eq!(feed.article_ids, vec![canonical.id.clone()]);
+        }
+        for path in [previous, output] {
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    fn write_archive(root: &Path, archive: &BTreeMap<String, Article>) {
+        fs::create_dir_all(root.join("articles")).unwrap();
+        let mut article_files = Vec::new();
+        for article in archive.values() {
+            let path = format!("articles/{}.json", &article.id[..2]);
+            let bytes = json(&Shard {
+                schema_version: SCHEMA_VERSION,
+                articles: vec![article.clone()],
+            }).unwrap();
+            article_files.push(FileEntry { path: path.clone(), sha256: digest(&bytes), count: 1 });
+            fs::write(root.join(path), bytes).unwrap();
+        }
+        fs::write(root.join("snapshot.json"), json(&Snapshot {
+            schema_version: SCHEMA_VERSION,
+            generated_at: now(),
+            generator_version: "test".to_string(),
+            freshness_policy: ALL_FEEDS_REFRESHED.to_string(),
+            default_feed: "main".to_string(),
+            feeds: Vec::new(),
+            article_files,
+        }).unwrap()).unwrap();
+    }
+
+    #[test]
     fn subsequent_merges_flatten_aliases_and_keep_identity_ownership_unique() {
         let mut archive = BTreeMap::new();
         let mut index = BTreeMap::new();
@@ -1530,7 +1615,7 @@ mod tests {
         assert_eq!(final_id, third);
         assert_ne!(first_merge, final_id);
         validate_aliases(&archive).unwrap();
-        assert!(index.values().all(|id| id == &final_id));
+        assert!(index.values().all(|ids| ids == &BTreeSet::from([final_id.clone()])));
         for article in archive.values() {
             validate_article(article).unwrap();
             if article.id != final_id {
