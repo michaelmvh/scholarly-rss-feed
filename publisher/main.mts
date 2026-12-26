@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { parseEnv, promisify } from "node:util";
+import { isDeepStrictEqual, parseEnv, promisify } from "node:util";
 import { githubClient, waitForDeployment, type GitHubRequest } from "./github.mts";
 
 const execute = promisify(execFile);
@@ -14,6 +14,8 @@ export interface Config {
   mode: "prepare" | "publish";
   bootstrap: boolean;
   allowShrink: boolean;
+  /** Hold back a snapshot that only has newer timestamps until the published one is this many hours older; 0 publishes every run. */
+  unchangedHours: number;
   gitName: string;
   gitEmail: string;
   mailto: string;
@@ -43,6 +45,14 @@ function boolean(env: NodeJS.ProcessEnv, name: string): boolean {
   const value = env[name] ?? "false";
   if (!["true", "false"].includes(value)) throw new Error(`${name} must be true or false`);
   return value === "true";
+}
+
+function unchangedHours(env: NodeJS.ProcessEnv): number {
+  const value = env.PUBLISH_UNCHANGED_AFTER_HOURS?.trim() || "0";
+  // The reader's monitor reports a snapshot older than 48 hours, so leave room for
+  // overnight schedule gaps and a missed run.
+  if (!/^\d+$/.test(value) || Number(value) > 24) throw new Error("PUBLISH_UNCHANGED_AFTER_HOURS must be a whole number from 0 to 24");
+  return Number(value);
 }
 
 async function credentials(file: string): Promise<{ githubToken: string; openalexKey: string }> {
@@ -82,6 +92,7 @@ export async function loadConfig(env: NodeJS.ProcessEnv): Promise<Config> {
     state, repository, mode,
     bootstrap: boolean(env, "BOOTSTRAP_EXPORT"),
     allowShrink: boolean(env, "ALLOW_FEED_SHRINK"),
+    unchangedHours: unchangedHours(env),
     gitName: required(env, "PUBLISH_GIT_NAME"),
     gitEmail,
     mailto,
@@ -152,6 +163,22 @@ async function findStaleFeeds(snapshotPath: string, collectionStartedAt: Date): 
     .filter((feed): feed is StaleFeed => typeof feed?.id === "string" && typeof feed?.collected_at === "string")
     .filter((feed) => Date.parse(feed.collected_at) < startedAtSecond)
     .map(({ id, collected_at }) => ({ id, collected_at }));
+}
+
+type Snapshot = Record<string, unknown> & { generated_at: string; feeds: (Record<string, unknown> & { id: string; collected_at: string })[] };
+
+/** Whether the candidate differs from the published snapshot only by timestamps, none of which
+ * would move forward by maxAgeHours or more. Article contents are covered by the shard checksums
+ * in snapshot.json, and a feed becoming stale or recovering by its freshness_policy. */
+export async function isPublishedCopyCurrent(published: string, candidate: string, maxAgeHours: number): Promise<boolean> {
+  const [before, after] = await Promise.all([published, candidate].map(async (directory) =>
+    JSON.parse(await readFile(path.join(directory, "snapshot.json"), "utf8")) as Snapshot));
+  const withoutTimes = ({ generated_at: _generated, feeds, ...rest }: Snapshot) =>
+    ({ ...rest, feeds: feeds.map(({ collected_at: _collected, ...feed }) => feed) });
+  if (!isDeepStrictEqual(withoutTimes(before), withoutTimes(after))) return false;
+  const times = (snapshot: Snapshot) => [snapshot.generated_at, ...snapshot.feeds.map((feed) => feed.collected_at)].map(Date.parse);
+  const publishedTimes = times(before);
+  return times(after).every((time, index) => time - publishedTimes[index] < maxAgeHours * 3_600_000);
 }
 
 async function summary(state: string, value: Record<string, unknown>): Promise<void> {
@@ -268,6 +295,21 @@ export async function publish(config: Config, dependencies: Dependencies = {}): 
     await run("node", ["scripts/validate-data.ts", candidate], {
       cwd: checkout, env: { ...cleanEnv, PREVIOUS_DATA: previous ? destination : "", ALLOW_FEED_SHRINK: String(config.allowShrink) },
     });
+    if (previous && config.unchangedHours > 0 && await isPublishedCopyCurrent(destination, candidate, config.unchangedHours)) {
+      const revision = await git(["rev-parse", "HEAD"]);
+      let deployed = true;
+      try { await wait(request, config.repository, revision); } catch (error) {
+        // Publishing starts a new build, which is how a failed deployment has always recovered.
+        deployed = false;
+        log(`Only timestamps changed, but the published revision's deployment could not be confirmed; publishing again. ${(error as Error).message}`);
+      }
+      if (deployed) {
+        await summary(config.state, { status: "unchanged", revision, ...staleSummary });
+        log(`Only timestamps changed, so nothing was published; the deployment of ${revision} was confirmed.`);
+        await removeRun(attempt, work);
+        return;
+      }
+    }
     const backup = path.join(attempt, "previous-data");
     if (previous) await rename(destination, backup);
     try { await rename(candidate, destination); } catch (error) {

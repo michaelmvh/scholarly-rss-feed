@@ -174,6 +174,13 @@ A run where one feed fell back still succeeds; `state/last-run.json` then lists 
 `stale_feeds` with the time its data was collected, and the task output has a
 `STALE FEED <id>` line with the refresh error.
 
+Every run gives the snapshot new collection times, so by default every run publishes, even
+when no paper changed. Set `PUBLISH_UNCHANGED_AFTER_HOURS=24` in `publisher.env` to skip
+those publications. The run summary then says `"status": "unchanged"`. New times are still
+published at least once a day while runs continue, which keeps the 48-hour monitor quiet. The reader's "Data
+collected" line shows the last published time, so it can be up to a day behind the last run.
+An installation without this setting keeps publishing every run.
+
 ## 7. Move the subdomain after preview acceptance
 
 Register/verify `reading.michaelmvh.com` in the reader's Pages settings. Set the reader
