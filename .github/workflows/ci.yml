@@ -55,7 +55,16 @@ jobs:
           if-no-files-found: error
 
   publisher-container:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Synology runs the amd64 image, an Apple silicon Mac the arm64 one.
+        include:
+          - platform: amd64
+            runner: ubuntu-latest
+          - platform: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -66,8 +75,8 @@ jobs:
           target: publisher
           load: true
           tags: reading-publisher:test
-          cache-from: type=gha,scope=publisher-ci
-          cache-to: type=gha,mode=max,scope=publisher-ci
+          cache-from: type=gha,scope=publisher-ci-${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=publisher-ci-${{ matrix.platform }}
       - name: Check publisher image without a network or Docker socket
         run: |
           docker run --rm --network none --read-only --cap-drop ALL --cap-add DAC_OVERRIDE \
