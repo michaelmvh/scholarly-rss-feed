@@ -6,6 +6,7 @@ mod github_history;
 mod google_scholar;
 mod openalex;
 mod openalex_enrichment;
+mod model_review;
 mod nanopore;
 mod protein_design;
 mod provenance;
@@ -202,6 +203,7 @@ struct FeedCacheKey {
     topics: Vec<String>,
     search_queries: Vec<String>,
     relevance_filter: Option<RelevanceFilter>,
+    excluded_openalex_types: Vec<String>,
     include_core: bool,
     core_available: bool,
     available_curated_sources: Vec<String>,
@@ -237,6 +239,8 @@ struct FeedRequest {
     topics: Vec<String>,
     search_queries: Vec<String>,
     relevance_filter: Option<RelevanceFilter>,
+    /// OpenAlex work types left out of core queries, besides supplementary materials.
+    excluded_openalex_types: Vec<String>,
     /// Whether the configured author/journal provider side is included.
     include_core: bool,
     /// Whether this feed has a configured or ad-hoc provider side available.
@@ -265,6 +269,7 @@ impl FeedRequest {
             topics: self.topics.clone(),
             search_queries: self.search_queries.clone(),
             relevance_filter: self.relevance_filter,
+            excluded_openalex_types: self.excluded_openalex_types.clone(),
             include_core: self.include_core,
             core_available: self.core_available,
             available_curated_sources: self.available_curated_sources.clone(),
@@ -1029,6 +1034,7 @@ async fn resolve_feed_request(
             topics: Vec::new(),
             search_queries: Vec::new(),
             relevance_filter: feed.relevance_filter,
+            excluded_openalex_types: Vec::new(),
             include_core,
             core_available,
             available_curated_sources,
@@ -1141,6 +1147,18 @@ async fn resolve_feed_request(
     topics.sort();
     topics.dedup();
 
+    let mut excluded_openalex_types = config.settings.excluded_openalex_types.clone();
+    // These go straight into an OpenAlex filter, where punctuation such as `,` has meaning.
+    if let Some(invalid) = excluded_openalex_types.iter().find(|name| {
+        name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+    }) {
+        return Err(ResolveFeedError::InvalidRequest(format!(
+            "excluded_openalex_types contains {invalid:?}; use OpenAlex type names such as \"dataset\"."
+        )));
+    }
+    excluded_openalex_types.sort();
+    excluded_openalex_types.dedup();
+
     Ok(Some(FeedRequest {
         provider,
         author_ids,
@@ -1156,6 +1174,7 @@ async fn resolve_feed_request(
         topics,
         search_queries,
         relevance_filter: feed.relevance_filter,
+        excluded_openalex_types,
         include_core,
         core_available,
         available_curated_sources,
@@ -1653,10 +1672,14 @@ async fn fetch_openalex_works_from(
     };
     // OpenAlex indexes each supplementary table, figure and data file deposited with a paper
     // as its own work of type `supplementary-materials`; they are never wanted in a feed.
+    // `excluded_openalex_types` adds the other kinds of record that are not papers.
     let type_suffix = if request.relevance_filter == Some(RelevanceFilter::ProteinDesign) {
-        ",type:article|preprint|review"
+        ",type:article|preprint|review".to_string()
     } else {
-        ",type:!supplementary-materials"
+        std::iter::once("supplementary-materials")
+            .chain(request.excluded_openalex_types.iter().map(String::as_str))
+            .map(|name| format!(",type:!{name}"))
+            .collect()
     };
     let from_suffix = format!(",from_publication_date:{}{type_suffix}", request.from);
 
@@ -3007,6 +3030,7 @@ optional = true
             topics: Vec::new(),
             search_queries: Vec::new(),
             relevance_filter: None,
+            excluded_openalex_types: Vec::new(),
             include_core: true,
             core_available: true,
             available_curated_sources: Vec::new(),
@@ -3035,6 +3059,7 @@ optional = true
             topics: Vec::new(),
             search_queries: Vec::new(),
             relevance_filter: None,
+            excluded_openalex_types: Vec::new(),
             include_core: true,
             core_available: true,
             available_curated_sources: Vec::new(),
@@ -3389,6 +3414,47 @@ optional = true
                 assert_eq!(params["cursor"], if index == 1 { "*" } else { "second" });
             }
         }
+    }
+
+    #[tokio::test]
+    async fn excluded_openalex_types_are_configurable_and_validated() {
+        let shipped: Config = toml::from_str(include_str!("../feeds.toml")).unwrap();
+        let request = resolve_feed_request(&[], &shipped, Provider::OpenAlex)
+            .await.unwrap().unwrap();
+        for name in ["dataset", "software", "peer-review", "paratext", "erratum", "retraction"] {
+            assert!(request.excluded_openalex_types.iter().any(|excluded| excluded == name), "{name}");
+        }
+        assert!(!request.excluded_openalex_types.contains(&"conference-abstract".to_string()));
+
+        let feed = "default_feed = \"main\"\n[feeds.main]\nauthor_ids = [\"A1\"]\n";
+        for (setting, expected) in [
+            ("", ",type:!supplementary-materials"),
+            (
+                "excluded_openalex_types = [\"software\", \"dataset\", \"software\"]",
+                ",type:!supplementary-materials,type:!dataset,type:!software",
+            ),
+        ] {
+            let config: Config = toml::from_str(&format!("{feed}[settings]\n{setting}\n")).unwrap();
+            let request = resolve_feed_request(&[], &config, Provider::OpenAlex)
+                .await.unwrap().unwrap();
+            let (api_base, server) = spawn_json_server(vec![
+                r#"{"results":[],"meta":{"next_cursor":null}}"#,
+            ]);
+            fetch_openalex_works_from(&CLIENT, &api_base, &request, 10).await.unwrap();
+            let raw = server.join().unwrap().remove(0);
+            let target = raw.split_whitespace().nth(1).unwrap();
+            let url = url::Url::parse(&format!("{api_base}{target}")).unwrap();
+            let params = url.query_pairs().collect::<HashMap<_, _>>();
+            assert!(params["filter"].ends_with(expected), "{}", params["filter"]);
+        }
+
+        let config: Config = toml::from_str(&format!(
+            "{feed}[settings]\nexcluded_openalex_types = [\"dataset,type:article\"]\n"
+        )).unwrap();
+        assert!(matches!(
+            resolve_feed_request(&[], &config, Provider::OpenAlex).await,
+            Err(ResolveFeedError::InvalidRequest(message)) if message.contains("excluded_openalex_types")
+        ));
     }
 
     #[tokio::test]

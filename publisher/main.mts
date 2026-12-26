@@ -21,6 +21,8 @@ export interface Config {
   mailto: string;
   githubToken: string;
   openalexKey: string;
+  /** GSRF_MODEL_* settings for the collector; empty when no model reviews the feeds. */
+  model: Record<string, string>;
 }
 
 interface CommandOptions {
@@ -77,6 +79,15 @@ async function credentials(file: string): Promise<{ githubToken: string; openale
   return { githubToken: key("PUBLISH_GITHUB_TOKEN"), openalexKey: key("GSRF_OPENALEX_API_KEY") };
 }
 
+function modelSettings(env: NodeJS.ProcessEnv): Record<string, string> {
+  const url = env.GSRF_MODEL_URL?.trim();
+  if (!url) return {};
+  const mode = env.GSRF_MODEL_MODE?.trim() || "report";
+  if (!["report", "apply"].includes(mode)) throw new Error("GSRF_MODEL_MODE must be report or apply");
+  const name = env.GSRF_MODEL_NAME?.trim();
+  return { GSRF_MODEL_URL: url, GSRF_MODEL_MODE: mode, ...(name ? { GSRF_MODEL_NAME: name } : {}) };
+}
+
 export async function loadConfig(env: NodeJS.ProcessEnv): Promise<Config> {
   const repository = env.PUBLISH_REPOSITORY?.trim() || "michaelmvh/reading-site";
   if (!/^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(repository)) throw new Error("PUBLISH_REPOSITORY must be owner/repository");
@@ -96,6 +107,7 @@ export async function loadConfig(env: NodeJS.ProcessEnv): Promise<Config> {
     gitName: required(env, "PUBLISH_GIT_NAME"),
     gitEmail,
     mailto,
+    model: modelSettings(env),
     ...await credentials(env.PUBLISH_SECRETS_FILE || "/run/secrets/credentials"),
   };
 }
@@ -261,7 +273,7 @@ export async function publish(config: Config, dependencies: Dependencies = {}): 
     if (previous) args.push("--previous", destination);
     const output = await run("scholarly-rss-feed", args, {
       cwd: config.state,
-      env: { ...cleanEnv, GSRF_CONFIG: "/config/feeds.toml", GSRF_CACHE_DIR: cache, GSRF_PROVIDER: "openalex", GSRF_MAILTO: config.mailto, GSRF_OPENALEX_API_KEY: config.openalexKey },
+      env: { ...cleanEnv, GSRF_CONFIG: "/config/feeds.toml", GSRF_CACHE_DIR: cache, GSRF_PROVIDER: "openalex", GSRF_MAILTO: config.mailto, GSRF_OPENALEX_API_KEY: config.openalexKey, ...config.model },
     });
     if (output) log(output);
     const staleFeeds = await findStaleFeeds(path.join(candidate, "snapshot.json"), collectionStartedAt);

@@ -17,6 +17,13 @@ pub struct Config {
 pub struct Settings {
     /// Default recency window in days when a feed omits `from`.
     pub from_days: Option<u32>,
+    /// OpenAlex work types that are not papers, left out of author, journal and search
+    /// queries. Supplementary materials are always left out.
+    #[serde(default)]
+    pub excluded_openalex_types: Vec<String>,
+    /// Links that the model review must never hide.
+    #[serde(default)]
+    pub always_show: Vec<String>,
 }
 
 /// A single named feed definition.

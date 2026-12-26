@@ -3,6 +3,10 @@ default_feed = "bioml"
 [settings]
 # Default recency window (in days) when a feed omits `from`.
 from_days = 365
+# Records that OpenAlex does not classify as papers. Remove a name to show that kind again,
+# or delete the whole setting to show them all. The protein-design feed is stricter: it
+# accepts only articles, preprints and reviews. Curated collections are never filtered.
+excluded_openalex_types = ["dataset", "software", "peer-review", "paratext", "erratum", "retraction"]
 
 # Each [feeds.<name>] block defines a feed selectable via ?feed=<name>.
 # `default_feed` above is the one served at the bare "/" URL.
