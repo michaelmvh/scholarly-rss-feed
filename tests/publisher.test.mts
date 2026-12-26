@@ -30,7 +30,7 @@ async function setup() {
     state: path.join(root, "state"), repository: "fixture/reading-site",
     mode: "prepare", bootstrap: true,
     allowShrink: false, gitName: "Fixture", gitEmail: "fixture@example.org",
-    mailto: "fixture@example.org", githubToken: "fixture-github-token", openalexKey: "fixture-openalex-key",
+    mailto: "fixture@example.org", githubToken: "fixture-github-token", openalexKey: "fixture-openalex-key", model: { GSRF_MODEL_URL: "http://model.example/v1" },
   };
   const calls: { command: string; args: string[]; env: NodeJS.ProcessEnv }[] = [];
   const log: string[] = [];
@@ -135,6 +135,7 @@ test("credentials are isolated from validation/npm and never put in command argu
         assert.equal(call.env.GSRF_OPENALEX_API_KEY, undefined);
       } else if (call.command === "scholarly-rss-feed") {
         assert.equal(call.env.GSRF_OPENALEX_API_KEY, f.config.openalexKey);
+        assert.equal(call.env.GSRF_MODEL_URL, "http://model.example/v1");
         assert.equal(call.env.PUBLISH_GITHUB_TOKEN, undefined);
       } else {
         assert.equal(call.env.PUBLISH_GITHUB_TOKEN, undefined);
@@ -236,6 +237,10 @@ test("configuration reads one dotenv credentials file and prepare is the default
     assert.equal(config.mode, "prepare");
     assert.equal(config.githubToken, "fixture-gh");
     assert.equal(config.openalexKey, "fixture-oa");
+    assert.deepEqual(config.model, {});
+    assert.deepEqual((await loadConfig({ ...env, GSRF_MODEL_URL: "http://model.example/v1" })).model,
+      { GSRF_MODEL_URL: "http://model.example/v1", GSRF_MODEL_MODE: "report" });
+    await assert.rejects(loadConfig({ ...env, GSRF_MODEL_URL: "http://model.example/v1", GSRF_MODEL_MODE: "on" }), /report or apply/);
     await assert.rejects(loadConfig({ ...env, SITE_URL: "https://example.org/" }), /reader build/);
     await assert.rejects(loadConfig({ ...env, PUBLISH_MODE: "unsafe" }), /PUBLISH_MODE/);
     await assert.rejects(loadConfig({ ...env, PUBLISH_REPOSITORY: "https://evil.example/repo" }), /owner\/repository/);
