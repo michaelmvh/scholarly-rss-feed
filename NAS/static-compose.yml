@@ -9,6 +9,8 @@ services:
       PUBLISH_SECRETS_FILE: /run/secrets/credentials
     volumes:
       - ./state:/state
+      # Paper explainers waiting to be published with "--explainers"
+      - ${EXPLAINERS_DIR:-./explainers}:/explainers
     secrets:
       - credentials
     read_only: true

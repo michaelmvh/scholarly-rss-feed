@@ -181,6 +181,16 @@ published at least once a day while runs continue, which keeps the 48-hour monit
 collected" line shows the last published time, so it can be up to a day behind the last run.
 An installation without this setting keeps publishing every run.
 
+### Paper explainers
+
+`docker compose -f static-compose.yml run --rm publisher --explainers` publishes the finished
+pages (`<address>.html`) waiting in `EXPLAINERS_DIR`, by default `./explainers`, as unlisted
+pages of the reader. It collects nothing and needs no OpenAlex calls. It uses the same lock and
+checkout as the collector, so the two never publish at once.
+
+Published files move to `published/` there, and pages the reader refuses move to `rejected/`.
+If a push or deployment fails, the pages stay where they are and the next run tries again.
+
 ## 7. Move the subdomain after preview acceptance
 
 Register/verify `reading.michaelmvh.com` in the reader's Pages settings. Set the reader
