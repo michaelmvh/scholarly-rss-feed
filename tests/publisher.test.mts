@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { githubClient, waitForDeployment } from "../publisher/github.mts";
-import { isPublishedCopyCurrent, loadConfig, publish, redact, removeRun, type Config, type Run } from "../publisher/main.mts";
+import { isPublishedCopyCurrent, loadConfig, publish, publishExplainers, redact, removeRun, type Config, type Run } from "../publisher/main.mts";
 
 const identity = {
   ...process.env, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.org",
@@ -23,13 +23,14 @@ async function setup() {
   git(seed, ["init", "--initial-branch=main"]);
   await mkdir(path.join(seed, "scripts"));
   await writeFile(path.join(seed, "scripts/validate-data.ts"), "// fixture");
+  await writeFile(path.join(seed, "scripts/validate-explainers.ts"), "// fixture");
   await writeFile(path.join(seed, "keep.txt"), "must survive");
   git(seed, ["add", "."]); git(seed, ["commit", "-m", "Bootstrap"]);
   git(seed, ["remote", "add", "origin", remote]); git(seed, ["push", "-u", "origin", "main"]);
   const config: Config = {
     state: path.join(root, "state"), repository: "fixture/reading-site",
     mode: "prepare", bootstrap: true,
-    allowShrink: false, unchangedHours: 0, gitName: "Fixture", gitEmail: "fixture@example.org",
+    allowShrink: false, unchangedHours: 0, explainers: path.join(root, "explainers"), gitName: "Fixture", gitEmail: "fixture@example.org",
     mailto: "fixture@example.org", githubToken: "fixture-github-token", openalexKey: "fixture-openalex-key", model: { GSRF_MODEL_URL: "http://model.example/v1" },
   };
   const calls: { command: string; args: string[]; env: NodeJS.ProcessEnv }[] = [];
@@ -69,6 +70,12 @@ async function setup() {
     if (command === "npm") return "";
     if (command === "node") {
       if (fail === "validate") throw new Error("validation failed");
+      if (args[0] === "scripts/validate-explainers.ts") {
+        for (const name of await readdir(args[1])) {
+          if ((await readFile(path.join(args[1], name), "utf8")).includes("<iframe")) throw new Error("not allowed");
+        }
+        return "";
+      }
       assert.ok((await lstat(path.join(args[1], "snapshot.json"))).isFile());
       return "";
     }
@@ -84,7 +91,11 @@ async function setup() {
     setSnapshotFeeds: (feeds: typeof snapshotFeeds) => { snapshotFeeds = feeds; },
     setSnapshotExtra: (extra: Record<string, unknown>) => { snapshotExtra = extra; },
     deploymentChecks: () => deploymentChecks,
-    run: () => publish(config, {
+    addExplainer: async (name: string, html: string) => {
+      await mkdir(config.explainers, { recursive: true });
+      await writeFile(path.join(config.explainers, name), html);
+    },
+    run: (action = publish) => action(config, {
       run, request: async () => ({}), log: (message) => log.push(message),
       wait: async () => { deploymentChecks++; if (fail === "deploy") throw new Error("deploy failed"); },
     }),
@@ -195,6 +206,53 @@ test("a snapshot stranded by a failed push is discarded and the next run publish
     // --is-ancestor exits non-zero (so the helper throws) when the stranded commit is gone from history.
     assert.throws(() => f.git(["merge-base", "--is-ancestor", strandedRevision, "HEAD"]));
     assert.equal(await readFile(path.join(f.config.state, "checkout/reader-ui.txt"), "utf8"), "independent UI update");
+  } finally { await rm(f.root, { recursive: true }); }
+});
+
+test("explainers are published without collecting, and each page only once", async () => {
+  const f = await setup();
+  try {
+    await mkdir(f.config.explainers);
+    await f.run(publishExplainers);
+    assert.equal(f.calls.length, 0, "nothing waiting costs nothing");
+
+    await f.addExplainer("a-paper.html", "first");
+    await f.run(publishExplainers);
+    assert.deepEqual((await readdir(f.config.explainers)), ["a-paper.html"], "prepare mode only checks");
+
+    f.config.mode = "publish";
+    await f.addExplainer("bad.html", "<iframe>");
+    await assert.rejects(f.run(publishExplainers), /refused 1 explainer.*\nbad\.html: not allowed/);
+    assert.equal(f.git(["show", "--pretty=%s", "--name-only", "HEAD"]), "Publish paper explainers\n\nexplainers/a-paper.html");
+    assert.deepEqual((await readdir(f.config.explainers)).sort(), ["published", "rejected"]);
+    assert.equal(f.deploymentChecks(), 1);
+    assert.ok(!f.calls.some((call) => call.command === "scholarly-rss-feed"));
+
+    // A later collector run leaves the pages alone.
+    await f.run();
+    assert.equal(await readFile(path.join(f.config.state, "checkout/explainers/a-paper.html"), "utf8"), "first");
+    assert.equal(f.git(["show", "--pretty=", "--name-only", "HEAD"]), "data/snapshot.json");
+  } finally { await rm(f.root, { recursive: true }); }
+});
+
+test("explainers wait for the shared lock and survive a failed push or deployment", async () => {
+  const f = await setup();
+  try {
+    f.config.mode = "publish";
+    await f.addExplainer("a-paper.html", "first");
+    await mkdir(path.join(f.config.state, "publisher.lock"), { recursive: true });
+    await assert.rejects(f.run(publishExplainers), /publisher is running/);
+    await rm(path.join(f.config.state, "publisher.lock"), { recursive: true });
+    for (const phase of ["push", "deploy"] as const) {
+      f.fail(phase);
+      await assert.rejects(f.run(publishExplainers), new RegExp(`${phase} failed`));
+      assert.deepEqual(await readdir(f.config.explainers), ["a-paper.html"]);
+    }
+    f.fail(undefined);
+    await f.run(publishExplainers);
+    assert.deepEqual(await readdir(f.config.explainers), ["published"]);
+    assert.equal(f.git(["rev-list", "--count", "HEAD"]), "2");
+    assert.equal(f.git(["rev-list", "--count", "origin/main..HEAD"]), "0");
   } finally { await rm(f.root, { recursive: true }); }
 });
 

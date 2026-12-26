@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual, parseEnv, promisify } from "node:util";
@@ -16,6 +16,8 @@ export interface Config {
   allowShrink: boolean;
   /** Hold back a snapshot that only has newer timestamps until the published one is this many hours older; 0 publishes every run. */
   unchangedHours: number;
+  /** Finished explainer pages wait here to be published. */
+  explainers: string;
   gitName: string;
   gitEmail: string;
   mailto: string;
@@ -104,6 +106,7 @@ export async function loadConfig(env: NodeJS.ProcessEnv): Promise<Config> {
     bootstrap: boolean(env, "BOOTSTRAP_EXPORT"),
     allowShrink: boolean(env, "ALLOW_FEED_SHRINK"),
     unchangedHours: unchangedHours(env),
+    explainers: path.resolve(env.EXPLAINERS_DIR?.trim() || "/explainers"),
     gitName: required(env, "PUBLISH_GIT_NAME"),
     gitEmail,
     mailto,
@@ -140,10 +143,14 @@ export async function removeRun(run: string, work: string): Promise<void> {
 }
 
 const snapshotCommitSubject = "Publish scholarly article data";
+const explainerCommitSubject = "Publish paper explainers";
+/** What each kind of publisher commit may contain. */
+const ownCommits: Record<string, string> = { [snapshotCommitSubject]: "data/", [explainerCommitSubject]: "explainers/" };
 
 // A snapshot commit whose push failed (for example a transient GitHub error) used to
 // block every later run until someone cleared it by hand. Such a commit holds only
-// collected data that this run's fresh export supersedes, so it is safe to drop.
+// collected data that this run's fresh export supersedes, or explainers that are still
+// waiting in the explainers folder, so it is safe to drop.
 // Anything else unpushed is still left alone for a person to inspect.
 async function discardStrandedSnapshotCommits(git: (args: string[]) => Promise<string>, log: (message: string) => void): Promise<void> {
   const strandedRevisions = (await git(["rev-list", "origin/main..HEAD"])).split("\n").filter(Boolean);
@@ -152,14 +159,15 @@ async function discardStrandedSnapshotCommits(git: (args: string[]) => Promise<s
     const subject = await git(["log", "-1", "--format=%s", revision]);
     const parentCount = (await git(["rev-list", "--parents", "-n", "1", revision])).split(" ").length - 1;
     const changedFiles = (await git(["diff-tree", "--no-commit-id", "--name-only", "-r", revision])).split("\n").filter(Boolean);
-    const isPublisherSnapshot = subject === snapshotCommitSubject && parentCount === 1
-      && changedFiles.every((file) => file.startsWith("data/"));
-    if (!isPublisherSnapshot) {
-      throw new Error(`Unpushed commit ${revision} is not a publisher data snapshot; inspect the checkout rather than discarding it`);
+    const folder = ownCommits[subject];
+    const isPublisherCommit = folder !== undefined && parentCount === 1
+      && changedFiles.every((file) => file.startsWith(folder));
+    if (!isPublisherCommit) {
+      throw new Error(`Unpushed commit ${revision} is not a publisher data snapshot or explainer; inspect the checkout rather than discarding it`);
     }
   }
   await git(["reset", "--hard", "origin/main"]);
-  log(`Discarded ${strandedRevisions.length} unpushed data snapshot commit(s) from an earlier failed push (${strandedRevisions.join(", ")}); this run exports a fresh snapshot instead.`);
+  log(`Discarded ${strandedRevisions.length} unpushed data snapshot commit(s) or explainer commit(s) from an earlier failed push (${strandedRevisions.join(", ")}); the publisher makes them again.`);
 }
 
 type StaleFeed = { id: string; collected_at: string };
@@ -199,7 +207,21 @@ async function summary(state: string, value: Record<string, unknown>): Promise<v
   await rename(temporary, path.join(state, "last-run.json"));
 }
 
-export async function publish(config: Config, dependencies: Dependencies = {}): Promise<void> {
+interface Session {
+  log: (message: string) => void;
+  run: Run;
+  request: GitHubRequest;
+  wait: typeof waitForDeployment;
+  work: string;
+  cache: string;
+  lock: string;
+  checkout: string;
+  cleanEnv: NodeJS.ProcessEnv;
+  git: (args: string[], cwd?: string) => Promise<string>;
+}
+
+/** Takes the lock that every kind of run shares, so that only one publishes at a time. */
+async function openSession(config: Config, dependencies: Dependencies): Promise<Session> {
   const log = (message: string) => (dependencies.log ?? console.log)(redact(message, config));
   const run: Run = dependencies.run ?? (async (command, args, options) => {
     try {
@@ -222,11 +244,7 @@ export async function publish(config: Config, dependencies: Dependencies = {}): 
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("A publisher is running, or a stale publisher.lock remains. Inspect Container Manager before removing the lock.");
     throw error;
   }
-  let attempt: string | undefined;
-  let failure: unknown;
   const checkout = path.join(config.state, "checkout");
-  const destination = path.join(checkout, "data");
-  const remote = `https://github.com/${config.repository}.git`;
   const cleanEnv: NodeJS.ProcessEnv = {
     PATH: process.env.PATH, HOME: home, LANG: "C.UTF-8",
     NPM_CONFIG_CACHE: path.join(config.state, "npm-cache"),
@@ -239,24 +257,62 @@ export async function publish(config: Config, dependencies: Dependencies = {}): 
     GIT_AUTHOR_NAME: config.gitName, GIT_COMMITTER_NAME: config.gitName,
     GIT_AUTHOR_EMAIL: config.gitEmail, GIT_COMMITTER_EMAIL: config.gitEmail,
   };
-  const git = (args: string[]) => run("git", args, { cwd: checkout, env: gitEnv });
+  const git = (args: string[], cwd = checkout) => run("git", args, { cwd, env: gitEnv });
+  return { log, run, request, wait, work, cache, lock, checkout, cleanEnv, git };
+}
+
+async function closeSession({ lock, log }: Session, failure: unknown): Promise<void> {
+  try { await rmdir(lock); } catch (error) {
+    if (!failure) throw error;
+    log("Could not remove publisher.lock; inspect it before the next run.");
+  }
+}
+
+/** Clones or fast-forwards the publishing checkout, refusing anything it doesn't recognize. */
+async function refreshCheckout(config: Config, { log, run, request, checkout, git }: Session): Promise<void> {
+  const remote = `https://github.com/${config.repository}.git`;
+  // Fail early for an expired/revoked token, even though cloning the public repository is anonymous.
+  await request(`/repos/${config.repository}`);
+  if (!(await exists(checkout))) {
+    await git(["clone", "--branch", "main", "--single-branch", "--", remote, checkout], config.state);
+  }
+  if ((await lstat(checkout)).isSymbolicLink()) throw new Error("Publishing checkout cannot be a symlink");
+  if (await realpath(await git(["rev-parse", "--show-toplevel"])) !== await realpath(checkout)) throw new Error("Invalid publishing checkout root");
+  if (await git(["remote", "get-url", "origin"]) !== remote) throw new Error("Publishing checkout has an unexpected origin");
+  if (await git(["remote", "get-url", "--push", "origin"]) !== remote) throw new Error("Publishing checkout has an unexpected push origin");
+  if (await git(["branch", "--show-current"]) !== "main") throw new Error("Publishing checkout must be on main");
+  if (await git(["status", "--porcelain"])) throw new Error("Publishing checkout is dirty; inspect it rather than discarding changes");
+  await git(["fetch", "origin", "main"]);
+  // Runs before the fast-forward, which would fail if main moved past a stranded commit.
+  await discardStrandedSnapshotCommits(git, log);
+  await git(["merge", "--ff-only", "origin/main"]);
+  if (await git(["rev-list", "--count", "origin/main..HEAD"]) !== "0") throw new Error("Unpushed commits remain; recover the previous push before starting another export");
+}
+
+const installValidator = ({ run, checkout, cleanEnv }: Session) =>
+  run("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: checkout, env: cleanEnv });
+
+/** Commits what is staged, which must all be in the folder that belongs to the subject, and waits until it is live. */
+async function pushAndWait(config: Config, { log, request, wait, git }: Session, subject: string): Promise<string> {
+  const folder = ownCommits[subject];
+  const files = (await git(["diff", "--cached", "--name-only"])).split("\n");
+  if (files.some((file) => !file.startsWith(folder))) throw new Error(`Refusing to commit changes outside ${folder}`);
+  await git(["commit", "-m", subject]);
+  const revision = await git(["rev-parse", "HEAD"]);
+  await git(["push", "origin", "HEAD:main"]);
+  log(`Pushed ${revision}; waiting for the matching Pages deploy job.`);
+  await wait(request, config.repository, revision);
+  return revision;
+}
+
+export async function publish(config: Config, dependencies: Dependencies = {}): Promise<void> {
+  const session = await openSession(config, dependencies);
+  const { log, run, request, wait, work, cache, checkout, cleanEnv, git } = session;
+  const destination = path.join(checkout, "data");
+  let attempt: string | undefined;
+  let failure: unknown;
   try {
-    // Fail early for an expired/revoked token, even though cloning the public repository is anonymous.
-    await request(`/repos/${config.repository}`);
-    if (!(await exists(checkout))) {
-      await run("git", ["clone", "--branch", "main", "--single-branch", "--", remote, checkout], { cwd: config.state, env: gitEnv });
-    }
-    if ((await lstat(checkout)).isSymbolicLink()) throw new Error("Publishing checkout cannot be a symlink");
-    if (await realpath(await git(["rev-parse", "--show-toplevel"])) !== await realpath(checkout)) throw new Error("Invalid publishing checkout root");
-    if (await git(["remote", "get-url", "origin"]) !== remote) throw new Error("Publishing checkout has an unexpected origin");
-    if (await git(["remote", "get-url", "--push", "origin"]) !== remote) throw new Error("Publishing checkout has an unexpected push origin");
-    if (await git(["branch", "--show-current"]) !== "main") throw new Error("Publishing checkout must be on main");
-    if (await git(["status", "--porcelain"])) throw new Error("Publishing checkout is dirty; inspect it rather than discarding changes");
-    await git(["fetch", "origin", "main"]);
-    // Runs before the fast-forward, which would fail if main moved past a stranded commit.
-    await discardStrandedSnapshotCommits(git, log);
-    await git(["merge", "--ff-only", "origin/main"]);
-    if (await git(["rev-list", "--count", "origin/main..HEAD"]) !== "0") throw new Error("Unpushed commits remain; recover the previous push before starting another export");
+    await refreshCheckout(config, session);
     if (!(await exists(path.join(checkout, "scripts/validate-data.ts")))) throw new Error("Merge the JSON-first reading-site PR before running the publisher");
     let previous = await exists(destination);
     if (previous) {
@@ -282,7 +338,7 @@ export async function publish(config: Config, dependencies: Dependencies = {}): 
     for (const feed of staleFeeds) {
       log(`WARNING: feed ${feed.id} failed to refresh and was republished as collected at ${feed.collected_at}; see the STALE FEED lines above.`);
     }
-    await run("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: checkout, env: cleanEnv });
+    await installValidator(session);
     await run("node", ["scripts/validate-data.ts", candidate], {
       cwd: checkout, env: { ...cleanEnv, PREVIOUS_DATA: previous ? destination : "", ALLOW_FEED_SHRINK: String(config.allowShrink) },
     });
@@ -303,7 +359,7 @@ export async function publish(config: Config, dependencies: Dependencies = {}): 
     await git(["fetch", "origin", "main"]);
     await git(["merge", "--ff-only", "origin/main"]);
     previous = await exists(destination);
-    await run("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: checkout, env: cleanEnv });
+    await installValidator(session);
     await run("node", ["scripts/validate-data.ts", candidate], {
       cwd: checkout, env: { ...cleanEnv, PREVIOUS_DATA: previous ? destination : "", ALLOW_FEED_SHRINK: String(config.allowShrink) },
     });
@@ -337,12 +393,7 @@ export async function publish(config: Config, dependencies: Dependencies = {}): 
       await summary(config.state, { status: "unchanged", revision, ...staleSummary });
       log("No public snapshot changes; the existing revision's deployment was confirmed.");
     } else {
-      if (diff.split("\n").some((file) => !file.startsWith("data/"))) throw new Error("Refusing to commit changes outside data/");
-      await git(["commit", "-m", snapshotCommitSubject]);
-      const revision = await git(["rev-parse", "HEAD"]);
-      await git(["push", "origin", "HEAD:main"]);
-      log(`Pushed ${revision}; waiting for the matching Pages deploy job.`);
-      await wait(request, config.repository, revision);
+      const revision = await pushAndWait(config, session, snapshotCommitSubject);
       await summary(config.state, { status: "deployed", revision, ...staleSummary });
       log(`Snapshot ${revision} deployed successfully.`);
     }
@@ -357,23 +408,79 @@ export async function publish(config: Config, dependencies: Dependencies = {}): 
     log(`Publication failed. ${attempt ? `Inspect ${attempt}. ` : ""}The last successful Pages deployment is not replaced by a failed export or validation.`);
     throw error;
   } finally {
-    try { await rmdir(lock); } catch (error) {
-      if (!failure) throw error;
-      log("Could not remove publisher.lock; inspect it before the next run.");
+    await closeSession(session, failure);
+  }
+}
+
+/** Publishes the finished pages waiting in the explainers folder, without collecting papers.
+ * Published files move to its "published" subfolder, so deleting a page from the site is final.
+ * A page the reader refuses moves to "rejected", so it can't hold up the others. */
+export async function publishExplainers(config: Config, dependencies: Dependencies = {}): Promise<void> {
+  const session = await openSession(config, dependencies);
+  const { log, run, checkout, cleanEnv, git, request, wait } = session;
+  const moveTo = async (folder: string, name: string) => {
+    await directory(path.join(config.explainers, folder));
+    await rename(path.join(config.explainers, name), path.join(config.explainers, folder, name));
+  };
+  let attempt: string | undefined;
+  let failure: unknown;
+  try {
+    const waiting = (await readdir(config.explainers, { withFileTypes: true }))
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".html")).map((entry) => entry.name).sort();
+    if (!waiting.length) { log("No explainers are waiting."); return; }
+    await refreshCheckout(config, session);
+    if (!(await exists(path.join(checkout, "scripts/validate-explainers.ts")))) throw new Error("The reading site does not accept explainers yet; update it first");
+    await installValidator(session);
+    attempt = await mkdtemp(path.join(session.work, "run-"));
+    const checked = new Map<string, string>();
+    const refused: string[] = [];
+    for (const [index, name] of waiting.entries()) {
+      // Checked on a copy, so what is committed is exactly what was checked.
+      const folder = path.join(attempt, String(index));
+      await mkdir(folder);
+      await copyFile(path.join(config.explainers, name), path.join(folder, name));
+      try {
+        await run("node", ["scripts/validate-explainers.ts", folder], { cwd: checkout, env: cleanEnv });
+        checked.set(name, path.join(folder, name));
+      } catch (error) {
+        refused.push(`${name}: ${(error as Error).message}`);
+        if (config.mode === "publish") await moveTo("rejected", name);
+      }
     }
+    if (config.mode === "prepare") {
+      log(`Checked ${waiting.length} explainer(s). Nothing was committed or pushed. Set PUBLISH_MODE=publish when ready.`);
+    } else if (checked.size) {
+      const destination = path.join(checkout, "explainers");
+      await directory(destination);
+      for (const [name, file] of checked) await copyFile(file, path.join(destination, name));
+      await git(["add", "--", "explainers"]);
+      if (await git(["diff", "--cached", "--name-only"])) await pushAndWait(config, session, explainerCommitSubject);
+      // Pushed before, but that run may have failed before the page went live.
+      else await wait(request, config.repository, await git(["rev-parse", "HEAD"]));
+      for (const name of checked.keys()) await moveTo("published", name);
+      log(`Published ${[...checked.keys()].join(", ")}.`);
+    }
+    if (refused.length) throw new Error(`The reading site refused ${refused.length} explainer(s):\n${refused.join("\n")}`);
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    if (attempt) await removeRun(attempt, session.work);
+    await closeSession(session, failure);
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   if (process.argv[2] === "--help") {
-    console.log("One-shot reading publisher. Configure publisher.env and the read-only secrets.env credentials file. PUBLISH_MODE=prepare is the default; publish commits, pushes, and verifies Pages deployment.");
+    console.log("One-shot reading publisher. Configure publisher.env and the read-only secrets.env credentials file. PUBLISH_MODE=prepare is the default; publish commits, pushes, and verifies Pages deployment. With --explainers it publishes only the pages waiting in EXPLAINERS_DIR.");
   } else {
     let config: Config | undefined;
     try {
-      if (process.argv.length > 2) throw new Error("Unexpected command-line arguments; configuration is supplied through publisher.env");
+      const [flag, ...rest] = process.argv.slice(2);
+      if (rest.length || (flag !== undefined && flag !== "--explainers")) throw new Error("The only argument is --explainers; other configuration is supplied through publisher.env");
       process.umask(0o077);
       config = await loadConfig(process.env);
-      await publish(config);
+      await (flag ? publishExplainers(config) : publish(config));
     } catch (error) {
       const message = (error as Error).message;
       console.error(config ? redact(message, config) : message);
