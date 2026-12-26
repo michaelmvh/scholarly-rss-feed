@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::discovery::snapshot::RefreshPolicy;
+use crate::model_review::Reviewer;
 use crate::provenance::DiscoverySource;
 use crate::reader::{CollectionDate, Publication};
 use crate::{Provider, ResolveFeedError};
@@ -364,7 +365,7 @@ fn load_previous(previous: Option<&Path>) -> Result<PreviousSnapshot, String> {
 /// The form of an identity key used for comparison. DOIs ignore letter case, and sources do
 /// disagree on it (arXiv's own `10.48550/arXiv.…` is `10.48550/arxiv.…` in OpenAlex). Stored
 /// keys keep their original spelling because the reader requires retained keys unchanged.
-fn comparable_key(key: &str) -> String {
+pub(crate) fn comparable_key(key: &str) -> String {
     if key.to_ascii_lowercase().starts_with("https://doi.org/") {
         key.to_lowercase()
     } else {
@@ -506,6 +507,7 @@ pub(crate) async fn run(args: &ExportArgs, config_path: &Path) -> Result<(), Str
     }
     let mut inputs = BTreeMap::new();
     let mut failed_feeds = BTreeMap::new();
+    let mut reviewer = Reviewer::from_env(&config.settings.always_show)?;
     for name in config.feeds.keys().collect::<BTreeSet<_>>() {
         let request = match crate::resolve_feed_request(
             &[("feed".to_string(), name.clone())],
@@ -525,13 +527,16 @@ pub(crate) async fn run(args: &ExportArgs, config_path: &Path) -> Result<(), Str
             }
         };
         println!("Collecting JSON data for {name}");
-        let works = match crate::fetch_works(&request, RefreshPolicy::RequireFresh).await {
+        let mut works = match crate::fetch_works(&request, RefreshPolicy::RequireFresh).await {
             Ok(works) => works,
             Err(error) => {
                 failed_feeds.insert(name.clone(), format!("Feed {name:?} discovery failed: {error}"));
                 continue;
             }
         };
+        if let Some(reviewer) = &mut reviewer {
+            reviewer.review(name, &mut works).await;
+        }
         let keys = works
             .iter()
             .map(|work| {
@@ -553,6 +558,9 @@ pub(crate) async fn run(args: &ExportArgs, config_path: &Path) -> Result<(), Str
                 collected_at: now(),
             },
         );
+    }
+    if let Some(reviewer) = &reviewer {
+        reviewer.finish();
     }
     export_with_failed_feeds(args, default, inputs, failed_feeds)
 }

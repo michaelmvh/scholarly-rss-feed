@@ -21,6 +21,9 @@ pub struct Settings {
     /// queries. Supplementary materials are always left out.
     #[serde(default)]
     pub excluded_openalex_types: Vec<String>,
+    /// Links that the model review must never hide.
+    #[serde(default)]
+    pub always_show: Vec<String>,
 }
 
 /// A single named feed definition.

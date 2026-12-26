@@ -6,6 +6,7 @@ mod github_history;
 mod google_scholar;
 mod openalex;
 mod openalex_enrichment;
+mod model_review;
 mod nanopore;
 mod protein_design;
 mod provenance;

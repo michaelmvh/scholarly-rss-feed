@@ -503,7 +503,7 @@ fn merge_work_version(existing: &mut Work, mut candidate: Work) {
     existing.curated_categories = curated_categories;
 }
 
-fn version_quality(work: &Work) -> (bool, bool, bool, &str) {
+pub(crate) fn version_quality(work: &Work) -> (bool, bool, bool, &str) {
     let has_pdf = work.oa_pdf_url().is_some();
     let has_abstract = work
         .abstract_inverted_index

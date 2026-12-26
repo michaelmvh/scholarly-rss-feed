@@ -356,6 +356,33 @@ Articles already collected keep their pages, and curated collections are never f
 with `relevance_filter = "protein_design"` ignores the setting because it accepts only articles,
 preprints and reviews.
 
+### Optional model review
+
+The JSON export can ask a language model to check each record. It is off unless
+`GSRF_MODEL_URL` is set, and it never affects the HTTP server.
+
+| Variable | Purpose |
+|---|---|
+| `GSRF_MODEL_URL` | Base address of an OpenAI-compatible server that supports JSON schema output, such as llama.cpp's `llama-server`: `http://host.docker.internal:8080/v1` |
+| `GSRF_MODEL_MODE` | `report` (default) only lists what would change; `apply` changes the feeds |
+| `GSRF_MODEL_NAME` | Model name to send, for servers that need one. Changing it reviews every record again |
+
+The model hides data and code deposits, figures, peer reviews, corrections and journal covers
+that the type filter missed, and a second version of a paper already in the feed. It also names
+section labels such as "Background:", which the collector cuts from the abstract. The model never
+writes published text. Records from curated collections are never hidden, and anything it is
+unsure about stays visible.
+
+Answers are kept in `model-verdicts.json` in `GSRF_CACHE_DIR`, so each record is checked once.
+A run spends at most ten minutes on this and continues a backlog next time. If the server is
+unreachable, records stay as collected. `model-review.json` in the same folder lists what the
+latest run hid or cleaned. To bring a record back, add its link to `always_show`:
+
+```toml
+[settings]
+always_show = ["https://doi.org/10.5281/zenodo.24590438"]
+```
+
 Each `people` entry accepts:
 
 | Key | Purpose |
